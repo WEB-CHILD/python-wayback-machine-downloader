@@ -4,8 +4,6 @@ import os
 import threading
 import time
 import urllib.parse
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from gzip import BadGzipFile
 from http import HTTPStatus
 from importlib.metadata import version
@@ -13,7 +11,7 @@ from socket import timeout
 from urllib.parse import urljoin, urlsplit
 
 from pywaybackup.Exception import Exception as ex
-from pywaybackup.helper import add_html_extension, check_nt, move_index, url_get_timestamp
+from pywaybackup.helper import add_html_extension, check_nt, move_index, parse_retry_after, url_get_timestamp
 from pywaybackup.SnapshotCollection import SnapshotCollection
 from pywaybackup.Verbosity import Verbosity as vb
 from pywaybackup.Worker import Worker
@@ -36,27 +34,6 @@ class RateLimited(Exception):
     def __init__(self, retry_after: float = None):
         super().__init__(f"429 Too Many Requests (Retry-After: {retry_after})")
         self.retry_after = retry_after
-
-
-def parse_retry_after(value: str) -> float:
-    """
-    Parse a Retry-After header value (delta-seconds or HTTP-date) into seconds.
-
-    Returns:
-        float | None: Seconds to wait (never negative), or None if absent/unparseable.
-    """
-    if not value:
-        return None
-    value = value.strip()
-    if value.isdigit():
-        return float(value)
-    try:
-        when = parsedate_to_datetime(value)
-    except (TypeError, ValueError):
-        return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
 
 
 class DownloadContext:
@@ -447,8 +424,7 @@ class DownloadArchive:
                 worker.message.write()
                 vb.write(
                     content=(
-                        f"\nRATE LIMITED -> stopping download ({reason}). "
-                        "Progress is kept - rerun later to resume."
+                        f"\nRATE LIMITED -> stopping download ({reason}). Progress is kept - rerun later to resume."
                     )
                 )
                 self.rate_limited = True

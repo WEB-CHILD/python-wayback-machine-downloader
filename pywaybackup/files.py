@@ -3,12 +3,33 @@ from typing import List, Optional  # 3.8
 
 import os
 import csv
+import json
+import time
 import requests
 from datetime import datetime
+from importlib.metadata import version
 from pywaybackup.Url import Url
 from pywaybackup.db import Database, waybackup_snapshots, select
 from pywaybackup.Verbosity import Verbosity as vb, Progressbar
 from pywaybackup.Exception import Exception as ex
+from pywaybackup.helper import parse_retry_after
+
+# Rows requested per CDX page. Small pages keep each response short-lived, so a stalled or
+# dropped connection only costs one page instead of the whole index.
+CDX_PAGE_SIZE = 2000
+# The CDX server is throttled much harder than snapshot downloads, so it has its own, slower
+# pacing - independent of --delay/--wait, which keep applying to the downloads only.
+# Pause between two page requests.
+CDX_PAGE_DELAY = 5
+# First backoff pause after a failed page; doubles with every further attempt.
+CDX_BACKOFF_BASE = 30
+# Upper bound for a single backoff pause (also caps Retry-After).
+CDX_MAX_BACKOFF = 600
+# Attempts per page before the query is given up (30+60+120+240+480+600+600s = ~35 min of retrying).
+CDX_MAX_ATTEMPTS = 8
+# connect / read timeout for a page request
+CDX_TIMEOUT = (30, 180)
+CDX_FIELDS = ["timestamp", "digest", "mimetype", "statuscode", "original"]
 
 
 @dataclass
@@ -53,8 +74,6 @@ class CDXquery:
         if not self.explicit:
             cdx_url += "/*"
 
-        limit = f"&limit={self.limit}" if self.limit else ""
-
         filter_statuscode = (
             f"&filter=statuscode:({'|'.join(self.filter_statuscode)})$" if self.filter_statuscode else ""
         )
@@ -64,11 +83,31 @@ class CDXquery:
             f"https://web.archive.org/cdx/search/cdx?"
             f"output=json"
             f"&url={cdx_url}{period}"
-            f"&fl=timestamp,digest,mimetype,statuscode,original"
-            f"{limit}"
+            f"&fl={','.join(CDX_FIELDS)}"
             f"{filter_filetype}"
             f"{filter_statuscode}"
         )
+
+    @property
+    def max_rows(self) -> Optional[int]:
+        """
+        int | None: Total number of rows the user asked for (`--limit`), None for no cap.
+        """
+        if isinstance(self.limit, bool) or not isinstance(self.limit, int) or self.limit <= 0:
+            return None
+        return self.limit
+
+    def page_url(self, page_size: int, resume_key: Optional[str] = None) -> str:
+        """
+        Build the url for one page of the query, continuing after `resume_key` if given.
+
+        The CDX server appends a resumption key to every page that is not the last one
+        (`showResumeKey=true`), which is handed back to fetch the next page.
+        """
+        url = f"{self.query_url}&limit={page_size}&showResumeKey=true"
+        if resume_key:
+            url += f"&resumeKey={requests.utils.quote(resume_key, safe='')}"
+        return url
 
 
 class File:
@@ -122,32 +161,110 @@ class CDXfile(File):
         self._open(mode="r")
         return iter(self._file_handler)
 
-    def request_snapshots(self, query: CDXquery):
+    def request_snapshots(self, query: CDXquery) -> bool:
+        """
+        Fetch the CDX index for `query` into the cdx file, page by page.
+
+        Small pages keep every request short, so a stalled or dropped connection only costs
+        one page. Pages are spaced by CDX_PAGE_DELAY seconds; a failed page is retried with
+        exponential backoff from CDX_BACKOFF_BASE, honouring Retry-After.
+        The file keeps the json-lines layout of the CDX server (header row, one row per line).
+
+        Returns:
+            bool: True if the cdx file is complete, False otherwise (the file is removed).
+        """
+        if not self._new:
+            return True
+
+        session = requests.Session()
+        session.headers.update(
+            {"User-Agent": f"bitdruid-python-wayback-downloader/{version('pywaybackup')}", "Accept": "application/json"}
+        )
+        max_rows = query.max_rows
+        rows_total, resume_key = 0, None
+        progress = Progressbar(unit=" rows", desc="download cdx".ljust(15))
+        complete = False
         try:
-            if not self._new:
-                return True
-            else:
-                with open(self.filepath, "w", encoding="utf-8") as cdxfile_io:
-                    with requests.get(query.query_url, stream=True, timeout=60) as r:
-                        r.raise_for_status()
-                        progress = Progressbar(unit="B", unit_scale=True, desc="download cdx".ljust(15))
-                        for chunk in r.iter_content(chunk_size=8192):
-                            if chunk:
-                                progress.update(len(chunk))
-                                cdxfile_io.write(chunk.decode("utf-8"))
-
-                return True
-
-        except requests.exceptions.ConnectionError:
-            vb.write(content="\nCONNECTION REFUSED -> could not query cdx server (max retries exceeded)")
-            os.remove(self.filepath)
+            with open(self.filepath, "w", encoding="utf-8") as f:
+                f.write("[" + json.dumps(CDX_FIELDS, separators=(",", ":")))
+                while max_rows is None or rows_total < max_rows:
+                    page_size = CDX_PAGE_SIZE if max_rows is None else min(CDX_PAGE_SIZE, max_rows - rows_total)
+                    rows, next_key = self._fetch_page(session, query.page_url(page_size, resume_key))
+                    for row in rows:
+                        f.write(",\n" + json.dumps(row, separators=(",", ":")))
+                    rows_total += len(rows)
+                    progress.update(len(rows))
+                    if not next_key or next_key == resume_key:
+                        break
+                    resume_key = next_key
+                    time.sleep(CDX_PAGE_DELAY)
+                f.write("]\n")
+            complete = True
+            return True
+        except requests.exceptions.RequestException as e:
+            vb.write(content=f"\nCould not query cdx server after {rows_total:,} rows: {e}")
             return False
         except Exception as e:
             ex.exception(message="\nUnknown error while querying cdx server", e=e)
-            os.remove(self.filepath)
             return False
+        finally:
+            progress.close()
+            session.close()
+            if not complete:
+                self.remove()  # never leave a partial cdx file that a later run would take as complete
 
-    def count_rows(self) -> str:
+    @staticmethod
+    def _fetch_page(session: requests.Session, url: str):
+        """
+        Fetch and parse one CDX page, retrying dropped connections, timeouts, truncated
+        bodies, 429 and 5xx with exponential backoff.
+
+        Returns:
+            tuple[list, str | None]: The snapshot rows and the resumption key (None on the last page).
+        """
+        for attempt in range(1, CDX_MAX_ATTEMPTS + 1):
+            retry_after = None
+            try:
+                r = session.get(url, timeout=CDX_TIMEOUT)
+                if r.status_code == 429 or r.status_code >= 500:
+                    retry_after = parse_retry_after(r.headers.get("Retry-After"))
+                    error = f"HTTP {r.status_code} {r.reason}"
+                else:
+                    r.raise_for_status()  # other 4xx will not get better by retrying
+                    return CDXfile._parse_page(r.text)
+            except (
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+                requests.exceptions.ChunkedEncodingError,
+                ValueError,  # truncated json body
+            ) as e:
+                error = f"{type(e).__name__}: {e}"
+            if attempt == CDX_MAX_ATTEMPTS:
+                break
+            pause = min(CDX_MAX_BACKOFF, max(retry_after or 0, CDX_BACKOFF_BASE * 2 ** (attempt - 1)))
+            vb.write(
+                content=f"\nCDX page failed ({error}) - attempt {attempt}/{CDX_MAX_ATTEMPTS}, retrying in {int(pause)}s"
+            )
+            time.sleep(pause)
+        raise requests.exceptions.RetryError(f"{error} (gave up after {CDX_MAX_ATTEMPTS} attempts)")
+
+    @staticmethod
+    def _parse_page(text: str):
+        """
+        Split a CDX json page into rows and resumption key.
+
+        A page looks like `[[header], [row], ..., [], ["<resumeKey>"]]`; the trailing
+        `[]` + key pair is missing on the last page and the whole page is `[]` if empty.
+        """
+        data = json.loads(text) if text.strip() else []
+        rows = data[1:]  # drop header
+        key = None
+        if len(rows) >= 2 and rows[-2] == [] and len(rows[-1]) == 1:
+            key = rows[-1][0]
+            rows = rows[:-2]
+        return [row for row in rows if len(row) == len(CDX_FIELDS)], key
+
+    def count_rows(self) -> int:
         """
         Count the containing rows.
         """

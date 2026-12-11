@@ -188,6 +188,7 @@ class Progressbar(Verbosity):
         ascii: str = None,
         bar_format: str = None,
     ):
+        self.pbar = None
         if not super().silent:
             self.unit = unit
             self.desc = desc

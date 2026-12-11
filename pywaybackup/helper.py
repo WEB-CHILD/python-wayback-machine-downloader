@@ -1,5 +1,8 @@
 import os
 import shutil
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+
 import magic
 
 # one instance for the run to keep resource usage low
@@ -102,3 +105,24 @@ def add_html_extension(filepath: str, filebuffer: bytes) -> str:
     if not check_index_mime(filebuffer):
         return filepath
     return filepath + ".html"
+
+
+def parse_retry_after(value: str) -> float:
+    """
+    Parse a Retry-After header value (delta-seconds or HTTP-date) into seconds.
+
+    Returns:
+        float | None: Seconds to wait (never negative), or None if absent/unparseable.
+    """
+    if not value:
+        return None
+    value = value.strip()
+    if value.isdigit():
+        return float(value)
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
