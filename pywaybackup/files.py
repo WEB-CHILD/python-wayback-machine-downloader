@@ -20,14 +20,18 @@ from pywaybackup.helper import parse_retry_after
 CDX_PAGE_SIZE = 1
 # The CDX server is throttled much harder than snapshot downloads, so it has its own, slower
 # pacing - independent of --delay/--wait, which keep applying to the downloads only.
-# Pause between two page requests adapts to the server: it doubles whenever the server says we
-# are too fast (429, up to CDX_PAGE_DELAY_MAX) and steps down by CDX_PAGE_DELAY_STEP after
-# CDX_PAGE_DELAY_RELAX_AFTER pages in a row without push-back (down to CDX_PAGE_DELAY_MIN).
-CDX_PAGE_DELAY_START = 10
-CDX_PAGE_DELAY_MIN = 5
+# Pause between two page requests adapts to the server: it doubles whenever the server pushes
+# back (a 429, or CDX_PUSHBACK_AFTER_FAILS failed attempts in a row on one page; up to
+# CDX_PAGE_DELAY_MAX) and steps down by CDX_PAGE_DELAY_STEP after CDX_PAGE_DELAY_RELAX_AFTER
+# pages in a row without push-back (down to CDX_PAGE_DELAY_MIN).
+CDX_PAGE_DELAY_START = 20
+CDX_PAGE_DELAY_MIN = 10
 CDX_PAGE_DELAY_MAX = 60
 CDX_PAGE_DELAY_STEP = 5
 CDX_PAGE_DELAY_RELAX_AFTER = 10
+# A single 5xx or dropped connection is load shedding and only retried; this many failed
+# attempts in a row on the same page count as push-back.
+CDX_PUSHBACK_AFTER_FAILS = 3
 # First backoff pause after a failed page; doubles with every further attempt.
 CDX_BACKOFF_BASE = 30
 # Upper bound for a single backoff pause (also caps Retry-After).
@@ -170,22 +174,22 @@ class CDXError(Exception):
 
 class _CDXPacer:
     """
-    Adaptive pause between CDX page requests: doubles on every 429 (the server says this client
-    is too fast), steps down slowly after a run of pages without one. 5xx answers are general
-    load shedding on the server side - a longer pause does not make them rarer - so they are
-    only retried with backoff and leave the pause alone.
+    Adaptive pause between CDX page requests: doubles on push-back, steps down slowly after a
+    run of pages without it. Push-back is a 429 (the server says this client is too fast) or a
+    page failing CDX_PUSHBACK_AFTER_FAILS times in a row. An occasional 5xx is general load
+    shedding - a longer pause does not make it rarer - so it is only retried with backoff.
     """
 
     def __init__(self, delay: float):
         self.delay = min(CDX_PAGE_DELAY_MAX, max(CDX_PAGE_DELAY_MIN, delay))
         self._clean = 0
 
-    def pushback(self):
+    def pushback(self, reason: str):
         self._clean = 0
         new = min(CDX_PAGE_DELAY_MAX, self.delay * 2)
         if new != self.delay:
             self.delay = new
-            vb.write(content=f"\nCDX server says we are too fast - pause between pages raised to {int(self.delay)}s")
+            vb.write(content=f"\n{reason} - pause between pages raised to {int(self.delay)}s")
 
     def page_done(self):
         self._clean += 1
@@ -342,7 +346,7 @@ class CDXfile(File):
                     retry_after = parse_retry_after(r.headers.get("Retry-After"))
                     error = f"HTTP {r.status_code} {r.reason}"
                     if on_pushback and r.status_code == 429:
-                        on_pushback()
+                        on_pushback("CDX server says we are too fast")
                 else:
                     r.raise_for_status()
                     return parse(r.text)
@@ -353,6 +357,8 @@ class CDXfile(File):
                 ValueError,  # truncated or garbled body
             ) as e:
                 error = f"{type(e).__name__}: {e}"
+            if on_pushback and attempt == CDX_PUSHBACK_AFTER_FAILS:
+                on_pushback(f"CDX page failed {attempt} times in a row")
             if attempt == CDX_MAX_ATTEMPTS:
                 break
             pause = min(CDX_MAX_BACKOFF, max(retry_after or 0, CDX_BACKOFF_BASE * 2 ** (attempt - 1)))
