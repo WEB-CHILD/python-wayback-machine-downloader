@@ -16,7 +16,7 @@ from pywaybackup.helper import parse_retry_after
 
 # Rows requested per CDX page. Small pages keep each response short-lived, so a stalled or
 # dropped connection only costs one page instead of the whole index.
-CDX_PAGE_SIZE = 2000
+CDX_PAGE_SIZE = 500
 # The CDX server is throttled much harder than snapshot downloads, so it has its own, slower
 # pacing - independent of --delay/--wait, which keep applying to the downloads only.
 # Pause between two page requests.
