@@ -20,8 +20,8 @@ from pywaybackup.helper import parse_retry_after
 CDX_PAGE_SIZE = 1
 # The CDX server is throttled much harder than snapshot downloads, so it has its own, slower
 # pacing - independent of --delay/--wait, which keep applying to the downloads only.
-# Pause between two page requests adapts to the server: it doubles whenever the server pushes
-# back (429 or 5xx, up to CDX_PAGE_DELAY_MAX) and steps down by CDX_PAGE_DELAY_STEP after
+# Pause between two page requests adapts to the server: it doubles whenever the server says we
+# are too fast (429, up to CDX_PAGE_DELAY_MAX) and steps down by CDX_PAGE_DELAY_STEP after
 # CDX_PAGE_DELAY_RELAX_AFTER pages in a row without push-back (down to CDX_PAGE_DELAY_MIN).
 CDX_PAGE_DELAY_START = 10
 CDX_PAGE_DELAY_MIN = 5
@@ -170,8 +170,10 @@ class CDXError(Exception):
 
 class _CDXPacer:
     """
-    Adaptive pause between CDX page requests: doubles on every push-back from the server
-    (429/5xx), steps down slowly after a run of pages without push-back.
+    Adaptive pause between CDX page requests: doubles on every 429 (the server says this client
+    is too fast), steps down slowly after a run of pages without one. 5xx answers are general
+    load shedding on the server side - a longer pause does not make them rarer - so they are
+    only retried with backoff and leave the pause alone.
     """
 
     def __init__(self, delay: float):
@@ -183,7 +185,7 @@ class _CDXPacer:
         new = min(CDX_PAGE_DELAY_MAX, self.delay * 2)
         if new != self.delay:
             self.delay = new
-            vb.write(content=f"\nCDX server is pushing back - pause between pages raised to {int(self.delay)}s")
+            vb.write(content=f"\nCDX server says we are too fast - pause between pages raised to {int(self.delay)}s")
 
     def page_done(self):
         self._clean += 1
@@ -269,7 +271,6 @@ class CDXfile(File):
                     "next": 0,
                     "rows": 0,
                     "offset": offset,
-                    "delay": CDX_PAGE_DELAY_START,
                 }
                 self._write_resume(state)
                 vb.write(content=f"\nCDX query spans {pages:,} pages")
@@ -282,7 +283,7 @@ class CDXfile(File):
                 )
 
             max_rows = query.max_rows
-            pacer = _CDXPacer(state.get("delay", CDX_PAGE_DELAY_START))
+            pacer = _CDXPacer(CDX_PAGE_DELAY_START)
             progress = Progressbar(unit="page", desc="download cdx".ljust(15), total=state["pages"])
             progress.update(state["next"])
             with open(self.filepath, "r+", encoding="utf-8") as f:
@@ -297,9 +298,7 @@ class CDXfile(File):
                     f.flush()
                     os.fsync(f.fileno())
                     pacer.page_done()
-                    state.update(
-                        next=state["next"] + 1, rows=state["rows"] + len(rows), offset=f.tell(), delay=pacer.delay
-                    )
+                    state.update(next=state["next"] + 1, rows=state["rows"] + len(rows), offset=f.tell())
                     self._write_resume(state)
                     progress.update(1)
                     if state["next"] < state["pages"]:
@@ -342,7 +341,7 @@ class CDXfile(File):
                 if r.status_code == 429 or r.status_code >= 500:
                     retry_after = parse_retry_after(r.headers.get("Retry-After"))
                     error = f"HTTP {r.status_code} {r.reason}"
-                    if on_pushback:
+                    if on_pushback and r.status_code == 429:
                         on_pushback()
                 else:
                     r.raise_for_status()
