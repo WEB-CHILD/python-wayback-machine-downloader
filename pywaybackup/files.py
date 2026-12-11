@@ -283,7 +283,7 @@ class CDXfile(File):
 
             max_rows = query.max_rows
             pacer = _CDXPacer(state.get("delay", CDX_PAGE_DELAY_START))
-            progress = Progressbar(unit=" pages", desc="download cdx".ljust(15), total=state["pages"])
+            progress = Progressbar(unit="page", desc="download cdx".ljust(15), total=state["pages"])
             progress.update(state["next"])
             with open(self.filepath, "r+", encoding="utf-8") as f:
                 f.seek(state["offset"])
