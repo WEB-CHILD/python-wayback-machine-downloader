@@ -211,8 +211,10 @@ class Progressbar(Verbosity):
         """
         if not super().silent:
             if self.pbar is not None:
-                self.pbar.update(progress)
-                self.pbar.refresh()
+                # update() redraws on its own unless throttled by mininterval; refreshing on top of
+                # that drew every step twice (visible as duplicate lines when the output is logged)
+                if not self.pbar.update(progress):
+                    self.pbar.refresh()
 
     def close(self):
         """
