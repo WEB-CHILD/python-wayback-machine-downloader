@@ -17,6 +17,10 @@ from pywaybackup.helper import parse_retry_after
 # Rows requested per CDX page. Small pages keep each response short-lived, so a stalled or
 # dropped connection only costs one page instead of the whole index.
 CDX_PAGE_SIZE = 500
+# Pages that are too slow for the gateway (504, cut-off or timed-out responses) are retried with
+# half the rows, down to this size. After CDX_GROW_AFTER good pages the size doubles back up.
+CDX_MIN_PAGE_SIZE = 50
+CDX_GROW_AFTER = 3
 # The CDX server is throttled much harder than snapshot downloads, so it has its own, slower
 # pacing - independent of --delay/--wait, which keep applying to the downloads only.
 # Pause between two page requests.
@@ -182,14 +186,20 @@ class CDXfile(File):
         )
         max_rows = query.max_rows
         rows_total, resume_key = 0, None
+        page_size, good_pages = CDX_PAGE_SIZE, 0
         progress = Progressbar(unit=" rows", desc="download cdx".ljust(15))
         complete = False
         try:
             with open(self.filepath, "w", encoding="utf-8") as f:
                 f.write("[" + json.dumps(CDX_FIELDS, separators=(",", ":")))
                 while max_rows is None or rows_total < max_rows:
-                    page_size = CDX_PAGE_SIZE if max_rows is None else min(CDX_PAGE_SIZE, max_rows - rows_total)
-                    rows, next_key = self._fetch_page(session, query.page_url(page_size, resume_key))
+                    remaining = None if max_rows is None else max_rows - rows_total
+                    rows, next_key, used_size = self._fetch_page(session, query, resume_key, page_size, remaining)
+                    # shrink to what worked; grow back after a few good pages
+                    good_pages = good_pages + 1 if used_size == page_size else 0
+                    page_size = used_size
+                    if good_pages >= CDX_GROW_AFTER and page_size < CDX_PAGE_SIZE:
+                        page_size, good_pages = min(CDX_PAGE_SIZE, page_size * 2), 0
                     for row in rows:
                         f.write(",\n" + json.dumps(row, separators=(",", ":")))
                     rows_total += len(rows)
@@ -214,36 +224,52 @@ class CDXfile(File):
                 self.remove()  # never leave a partial cdx file that a later run would take as complete
 
     @staticmethod
-    def _fetch_page(session: requests.Session, url: str):
+    def _fetch_page(session: requests.Session, query: CDXquery, resume_key, page_size: int, remaining=None):
         """
         Fetch and parse one CDX page, retrying dropped connections, timeouts, truncated
-        bodies, 429 and 5xx with exponential backoff.
+        bodies, 429 and 5xx with exponential backoff. If the page was too slow for the
+        gateway (504, cut off, read timeout), the retry asks for half the rows.
 
         Returns:
-            tuple[list, str | None]: The snapshot rows and the resumption key (None on the last page).
+            tuple[list, str | None, int]: The snapshot rows, the resumption key (None on the
+            last page) and the page size that succeeded.
         """
         for attempt in range(1, CDX_MAX_ATTEMPTS + 1):
-            retry_after = None
+            retry_after, too_slow = None, False
+            size = page_size if remaining is None else min(page_size, remaining)
             try:
-                r = session.get(url, timeout=CDX_TIMEOUT)
+                r = session.get(query.page_url(size, resume_key), timeout=CDX_TIMEOUT)
                 if r.status_code == 429 or r.status_code >= 500:
                     retry_after = parse_retry_after(r.headers.get("Retry-After"))
                     error = f"HTTP {r.status_code} {r.reason}"
+                    too_slow = r.status_code == 504
                 else:
                     r.raise_for_status()  # other 4xx will not get better by retrying
-                    return CDXfile._parse_page(r.text)
+                    return (*CDXfile._parse_page(r.text), page_size)
+            except (
+                requests.exceptions.ReadTimeout,
+                requests.exceptions.ChunkedEncodingError,
+                ValueError,  # truncated json body
+            ) as e:
+                error = f"{type(e).__name__}: {e}"
+                too_slow = True
             except (
                 requests.exceptions.ConnectionError,
                 requests.exceptions.Timeout,
-                requests.exceptions.ChunkedEncodingError,
-                ValueError,  # truncated json body
             ) as e:
                 error = f"{type(e).__name__}: {e}"
             if attempt == CDX_MAX_ATTEMPTS:
                 break
             pause = min(CDX_MAX_BACKOFF, max(retry_after or 0, CDX_BACKOFF_BASE * 2 ** (attempt - 1)))
+            shrink = ""
+            if too_slow and page_size > CDX_MIN_PAGE_SIZE:
+                page_size = max(CDX_MIN_PAGE_SIZE, page_size // 2)
+                shrink = f" with {page_size} rows"
             vb.write(
-                content=f"\nCDX page failed ({error}) - attempt {attempt}/{CDX_MAX_ATTEMPTS}, retrying in {int(pause)}s"
+                content=(
+                    f"\nCDX page failed ({error}) - attempt {attempt}/{CDX_MAX_ATTEMPTS}, "
+                    f"retrying in {int(pause)}s{shrink}"
+                )
             )
             time.sleep(pause)
         raise requests.exceptions.RetryError(f"{error} (gave up after {CDX_MAX_ATTEMPTS} attempts)")
