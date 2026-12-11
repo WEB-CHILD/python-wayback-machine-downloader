@@ -107,9 +107,11 @@ class CDXquery:
     @property
     def num_pages_url(self) -> str:
         """
-        str: Url asking the CDX server how many pages the query spans.
+        str: Url asking the CDX server how many pages the query spans. Without `output=json`
+        and `fl`: in json mode the server answers with an empty table instead of the number.
         """
-        return f"{self.query_url}&showNumPages=true&pageSize={CDX_PAGE_SIZE}"
+        url = self.query_url.replace("output=json&", "").replace(f"&fl={','.join(CDX_FIELDS)}", "")
+        return f"{url}&showNumPages=true&pageSize={CDX_PAGE_SIZE}"
 
     def page_url(self, page: int) -> str:
         """
@@ -158,6 +160,12 @@ class File:
         if os.path.exists(self.filepath):
             return True
         return False
+
+
+class CDXError(Exception):
+    """
+    The CDX server gave an answer that will not change on retry.
+    """
 
 
 class _CDXPacer:
@@ -238,8 +246,8 @@ class CDXfile(File):
             bool: True if the cdx file is complete, False otherwise.
         """
         state = self._read_resume()
-        if not self._new and state is None:
-            return True  # complete cdx file from an earlier run
+        if not self._new and state is None and os.path.getsize(self.filepath) > 0:
+            return True  # complete cdx file from an earlier run (an empty file is a run stopped before page 0)
         if state is not None and (state.get("query") != query.query_url or not os.path.exists(self.filepath)):
             vb.write(content="\nCDX query changed since the interrupted run - starting the CDX download over")
             state = None
@@ -251,7 +259,7 @@ class CDXfile(File):
         progress = None
         try:
             if state is None:
-                pages = self._fetch(session, query.num_pages_url, lambda text: int(text.strip()))
+                pages = self._fetch(session, query.num_pages_url, self._parse_num_pages)
                 with open(self.filepath, "w", encoding="utf-8") as f:
                     f.write("[" + json.dumps(CDX_FIELDS, separators=(",", ":")))
                     offset = f.tell()
@@ -301,7 +309,7 @@ class CDXfile(File):
             vb.write(content=f"\nCDX download complete: {state['rows']:,} rows")
             return True
 
-        except requests.exceptions.RequestException as e:
+        except (requests.exceptions.RequestException, CDXError) as e:
             done = f" at page {state['next']:,} of {state['pages']:,}" if state else ""
             vb.write(
                 content=(
@@ -356,6 +364,17 @@ class CDXfile(File):
             )
             time.sleep(pause)
         raise requests.exceptions.RetryError(f"{error} (gave up after {CDX_MAX_ATTEMPTS} attempts)")
+
+    @staticmethod
+    def _parse_num_pages(text: str) -> int:
+        """
+        Parse the page count. A 200 answer that is not a number will not change on retry,
+        so it is raised as a non-retryable error.
+        """
+        try:
+            return int(text.strip())
+        except ValueError:
+            raise CDXError(f"unexpected answer to the CDX page count request: {text.strip()[:200]!r}") from None
 
     @staticmethod
     def _parse_page(text: str) -> list:
