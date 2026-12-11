@@ -339,6 +339,7 @@ class PyWayBackup:
         )
         if self._cdxfile.request_snapshots(cdxquery):
             return True
+        self._keep = True  # keep the partial cdx so the next run resumes the query
         return False
 
     def _prep_collection(self) -> SnapshotCollection:
