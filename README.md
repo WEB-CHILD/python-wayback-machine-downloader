@@ -287,7 +287,7 @@ Only resumes queries if:
 - command is identical by `URL`, `mode`, and `optional query parameters`
   > **Note:** Changing URL, mode selection, query parameters or output prevents automatic resumption.
 
-The CDX index is fetched in small pages. Pages are requested 5 seconds apart; failed pages (dropped connections, timeouts, `429`, `5xx`) are retried with an exponential backoff starting at 30 seconds, honouring the server's `Retry-After`. This CDX pacing is independent of `--delay`/`--wait`, which only apply to snapshot downloads.
+The CDX index is fetched in small pages. Pages are requested 30 seconds apart and shrink automatically when the server is too slow to answer; failed pages (dropped connections, timeouts, `429`, `5xx`) are retried with an exponential backoff starting at 30 seconds, honouring the server's `Retry-After`. This CDX pacing is independent of `--delay`/`--wait`, which only apply to snapshot downloads.
 
 <br>
 <br>
