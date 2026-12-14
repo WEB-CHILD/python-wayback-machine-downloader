@@ -187,6 +187,7 @@ class Progressbar(Verbosity):
         total: int = None,
         ascii: str = None,
         bar_format: str = None,
+        initial: int = 0,
     ):
         self.pbar = None
         if not super().silent:
@@ -203,6 +204,7 @@ class Progressbar(Verbosity):
                 total=self.total,
                 ascii=self.ascii,
                 bar_format=self.bar_format,
+                initial=initial,  # work done before this run; not counted in the rate
             )
 
     def update(self, progress: int):

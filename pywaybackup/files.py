@@ -288,8 +288,9 @@ class CDXfile(File):
 
             max_rows = query.max_rows
             pacer = _CDXPacer(CDX_PAGE_DELAY_START)
-            progress = Progressbar(unit="page", desc="download cdx".ljust(15), total=state["pages"])
-            progress.update(state["next"])
+            progress = Progressbar(
+                unit="page", desc="download cdx".ljust(15), total=state["pages"], initial=state["next"]
+            )
             with open(self.filepath, "r+", encoding="utf-8") as f:
                 f.seek(state["offset"])
                 f.truncate()  # drop a page that was written but not recorded
